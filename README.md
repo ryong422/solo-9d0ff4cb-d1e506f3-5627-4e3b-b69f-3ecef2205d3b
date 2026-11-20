@@ -48,11 +48,13 @@ pytest -q
 
 * **Node** — a machine with `capacity` CPU slots.
 * **Job** — submitted with a client-provided `job_id`, `required_slots`, and
-  `max_duration_seconds`. A job leases *all* of its slots on **one** node; a
-  request is never split across nodes.
+  `max_duration_seconds`, optionally `depends_on` other job ids. A job leases
+  *all* of its slots on **one** node; a request is never split across nodes.
 * **Lease** — a running job holds its slots from `started_at` until
   `lease_expires_at` (`started_at + max_duration_seconds`). It can be
   returned early, otherwise it expires automatically.
+* **Dependency** — a persisted edge `job → prerequisite`. A job may be
+  dispatched only when every direct prerequisite is `completed`.
 * **Queue** — jobs are ordered by submission (`seq`). Jobs that cannot start
   stay `queued`; they do not block jobs that fit except as described below.
 
@@ -61,16 +63,46 @@ pytest -q
 Every scheduling pass runs in a single `BEGIN IMMEDIATE` SQLite transaction:
 
 1. Expire leases whose `lease_expires_at <= now`, releasing their slots.
-2. If the queue head fits on some node right now, dispatch it (best fit:
+2. Build the **ready** queue: queued jobs whose prerequisites are all
+   `completed`. Jobs still waiting on a prerequisite are excluded — they
+   reserve no capacity and never act as the queue head, so they cannot stall
+   independent work behind them.
+3. If the first ready job fits on some node right now, dispatch it (best fit:
    smallest node with enough free slots). Repeat.
-3. If the head cannot start yet, compute its **earliest start time** from
-   leases that are running right now, then walk the rest of the queue in
-   order. A later job is dispatched only if it can start now on one node and
-   its full lease ends by the head's earliest start — i.e. it provably does
-   not delay the head. Jobs that fail this check keep their queue position.
-4. If the head can never fit on any configured node, it has no finite start
-   time to protect; it stays queued at position 1, and later jobs that fit
-   may use idle slots (they run around the head, never put it further back).
+4. If the ready head cannot start yet, compute its **earliest start time**
+   from leases that are running right now, then walk the rest of the ready
+   queue in order. A later job is dispatched only if it can start now on one
+   node and its full lease ends by the head's earliest start — i.e. it
+   provably does not delay the head. Jobs that fail this check keep their
+   queue position.
+5. If the ready head can never fit on any configured node, it has no finite
+   start time to protect; it stays queued at its position, and later ready
+   jobs that fit may use idle slots.
+
+When a prerequisite completes, its successors simply become ready and rejoin
+the same policy at their original `seq` position, so the normal backfill
+rules apply again.
+
+### Dependencies and batches
+
+* `POST /jobs/batch` submits a whole group atomically. Batches may reference
+  jobs in the same batch or already-existing jobs.
+* Validation runs before any insert: an unknown prerequisite, a duplicate
+  `job_id` (inside the batch or against the database), or a dependency cycle
+  rejects the **entire batch** and nothing is queued.
+* Each job exists exactly once; a job may have several prerequisites but is
+  only inserted through a batch (or a single submit, which is a batch of
+  one), so a cycle can only be introduced by a new batch and is detected with
+  an iterative DFS before writing.
+* Only `completed` counts as done. `expired` is a permanent failure: the job
+  and every downstream job stay `queued` and report
+  `dependency_blocked_reason = "prerequisite_expired"` with the expired ids
+  in `waiting_on`. They are never dispatched automatically.
+* A dependency-blocked job reports `waiting_for_prerequisites` (and the
+  pending ids) while it waits.
+* Edges live in the `job_dependencies` table, so chains survive a restart.
+  A SQLite trigger also refuses to move a job to `running` while a direct
+  prerequisite is not `completed`.
 
 Notes:
 
@@ -99,6 +131,11 @@ Notes:
   failure cannot undo a successful release.
 * Duplicate `job_id` submissions return `409`; the unique constraint is the
   final arbiter under concurrent submissions.
+* Batch submission is one transaction: validation (unknown prerequisite,
+  duplicate, cycle) and all inserts either all succeed or all roll back.
+* Dependency dispatch is checked inside the same scheduling transaction, and
+  a SQLite trigger is a second safety net against writing a running row whose
+  prerequisites are not complete.
 
 ---
 
@@ -110,8 +147,9 @@ Notes:
 | `GET` | `/nodes` | List nodes with used/free slots |
 | `GET` | `/nodes/{node_id}` | One node's capacity and usage |
 | `POST` | `/jobs` | Submit a job (dispatches immediately if possible) |
+| `POST` | `/jobs/batch` | Submit a group atomically, with optional prerequisites |
 | `GET` | `/jobs?status=` | List jobs in submission order |
-| `GET` | `/jobs/{job_id}` | Status, assigned node, lease expiry, remaining time |
+| `GET` | `/jobs/{job_id}` | Status, node, lease expiry, prerequisites |
 | `POST` | `/jobs/{job_id}/release` | Return a running lease early |
 | `GET` | `/queue/head` | Queue head's estimated earliest start |
 | `GET` | `/queue` | Queued jobs plus the head estimate |
@@ -169,18 +207,62 @@ curl -s localhost:8000/jobs/plate-002   # status: running, node: farm-1
 
 `blocked_reason` is one of `waiting_for_free_slots`,
 `insufficient_capacity` (no node is large enough), or
-`no_nodes_configured`; it is `null` when the head is not blocked.
+`no_nodes_configured`; it is `null` when the head is not blocked. If no
+queued job is ready, the first queued job is shown together with
+`waiting_for_prerequisites` or `prerequisite_expired`.
+
+### Dependency walkthrough
+
+```bash
+# Three-stage pipeline submitted as one group.
+curl -s -X POST localhost:8000/jobs/batch \
+  -H 'content-type: application/json' \
+  -d '{"jobs":[
+        {"job_id":"sim","required_slots":2,"max_duration_seconds":20},
+        {"job_id":"render","required_slots":2,"max_duration_seconds":10,
+         "depends_on":["sim"]},
+        {"job_id":"comp","required_slots":2,"max_duration_seconds":10,
+         "depends_on":["render"]}
+      ]}'
+
+# sim runs; render and comp are queued with a blocking reason
+curl -s localhost:8000/jobs/render
+# {"status":"queued","depends_on":["sim"],
+#  "dependency_blocked_reason":"waiting_for_prerequisites",
+#  "waiting_on":["sim"], ...}
+
+# Finish sim: render becomes dispatchable immediately
+curl -s -X POST localhost:8000/jobs/sim/release
+curl -s localhost:8000/jobs/render   # status: running
+
+# If sim instead expires, render and comp stay queued forever:
+# "dependency_blocked_reason":"prerequisite_expired",
+# "waiting_on":["sim"]
+
+# A cycle (or an unknown prerequisite) rejects the whole batch:
+curl -s -X POST localhost:8000/jobs/batch \
+  -H 'content-type: application/json' \
+  -d '{"jobs":[
+        {"job_id":"a","required_slots":1,"max_duration_seconds":5,
+         "depends_on":["b"]},
+        {"job_id":"b","required_slots":1,"max_duration_seconds":5,
+         "depends_on":["a"]}
+      ]}'
+# 409 {"detail":"dependency cycle detected: a -> b -> a"}
+```
 
 ---
 
 ## Implementation map
 
 ```
-app/db.py          SQLite schema, transactions, invariant triggers
-app/scheduler.py   FIFO + backfill policy, leases, expiry, head estimate
+app/db.py          SQLite schema, transactions, invariant triggers,
+                   job_dependencies edges
+app/scheduler.py   FIFO + backfill policy, leases, expiry, dependencies
 app/models.py      Pydantic request/response models (drives /docs)
 app/main.py        FastAPI routes, error mapping, background reaper
-tests/             38 tests: policy, leases, rollback, concurrency, HTTP, SQL
+tests/             59 tests: policy, leases, rollback, concurrency, HTTP, SQL,
+                   dependency batches, cycles, restart persistence
 Dockerfile         production image (non-root, healthcheck)
 Dockerfile.test    image that runs pytest
 docker-compose.yml single service + named volume for the SQLite file

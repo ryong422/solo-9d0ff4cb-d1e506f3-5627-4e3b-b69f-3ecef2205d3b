@@ -43,12 +43,24 @@ CREATE TABLE IF NOT EXISTS jobs (
     )
 );
 
+-- A job may only acquire a slot once every direct prerequisite reached the
+-- ``completed`` state.  Edges are persisted so the relationship survives a
+-- restart; both endpoints are real jobs and a job cannot depend on itself.
+CREATE TABLE IF NOT EXISTS job_dependencies (
+    job_id            TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    depends_on_job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+    PRIMARY KEY (job_id, depends_on_job_id),
+    CHECK (job_id <> depends_on_job_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_jobs_status_seq
     ON jobs (status, seq);
 CREATE INDEX IF NOT EXISTS idx_jobs_node_status
     ON jobs (assigned_node, status);
 CREATE INDEX IF NOT EXISTS idx_jobs_status_expiry
     ON jobs (status, expires_at_us);
+CREATE INDEX IF NOT EXISTS idx_job_dependencies_prereq
+    ON job_dependencies (depends_on_job_id);
 
 -- Defence in depth: even if a future code path (or a manual statement)
 -- tries to overbook a node, SQLite rejects it.  The scheduler's in-memory
@@ -81,6 +93,34 @@ BEGIN
           AND seq <> NEW.seq
     ) + NEW.required_slots > (
         SELECT capacity FROM nodes WHERE node_id = NEW.assigned_node
+    );
+END;
+
+-- Defence in depth for dependency ordering: a job may never enter the
+-- running state while any direct prerequisite is not completed.
+CREATE TRIGGER IF NOT EXISTS jobs_dependency_required_insert
+BEFORE INSERT ON jobs
+WHEN NEW.status = 'running'
+BEGIN
+    SELECT RAISE(ABORT, 'job has unmet prerequisites')
+    WHERE EXISTS (
+        SELECT 1
+        FROM job_dependencies d
+        JOIN jobs p ON p.job_id = d.depends_on_job_id
+        WHERE d.job_id = NEW.job_id AND p.status <> 'completed'
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS jobs_dependency_required_update
+BEFORE UPDATE OF status ON jobs
+WHEN NEW.status = 'running'
+BEGIN
+    SELECT RAISE(ABORT, 'job has unmet prerequisites')
+    WHERE EXISTS (
+        SELECT 1
+        FROM job_dependencies d
+        JOIN jobs p ON p.job_id = d.depends_on_job_id
+        WHERE d.job_id = NEW.job_id AND p.status <> 'completed'
     );
 END;
 

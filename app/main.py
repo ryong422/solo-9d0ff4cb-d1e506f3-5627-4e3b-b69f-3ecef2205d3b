@@ -16,6 +16,8 @@ from .db import Store
 from .models import (
     ErrorResponse,
     HeadEstimate,
+    JobBatchRequest,
+    JobBatchResponse,
     JobSubmitRequest,
     JobView,
     NodeConfigRequest,
@@ -87,11 +89,15 @@ def create_app(
 
     app = FastAPI(
         title="Render Farm Slot Scheduler",
-        version="1.0.0",
+        version="1.1.0",
         description=(
             "Backfills idle CPU slots for queued render jobs while preserving "
             "queue order. Every job leases all of its slots on one node; "
-            "leases are returned explicitly or expire automatically."
+            "leases are returned explicitly or expire automatically. Jobs may "
+            "declare prerequisites and are submitted in atomic groups via "
+            "POST /jobs/batch; a successor is only dispatched once every "
+            "prerequisite completed, and an expired prerequisite blocks the "
+            "downstream chain."
         ),
         lifespan=lifespan,
     )
@@ -154,15 +160,41 @@ def create_app(
         status_code=status.HTTP_201_CREATED,
         tags=["jobs"],
         summary="Submit a job and attempt immediate dispatch",
-        responses={409: {"model": ErrorResponse}},
+        responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
     )
     def submit_job(payload: JobSubmitRequest) -> JobView:
         job = scheduler.submit_job(
             job_id=payload.job_id,
             required_slots=payload.required_slots,
             max_duration_seconds=payload.max_duration_seconds,
+            depends_on=payload.depends_on,
         )
         return JobView(**job)
+
+    @app.post(
+        "/jobs/batch",
+        response_model=JobBatchResponse,
+        status_code=status.HTTP_201_CREATED,
+        tags=["jobs"],
+        summary="Submit a group of jobs with optional prerequisites",
+        responses={
+            400: {"model": ErrorResponse},
+            409: {"model": ErrorResponse},
+        },
+    )
+    def submit_job_batch(payload: JobBatchRequest) -> JobBatchResponse:
+        jobs = scheduler.submit_jobs(
+            [
+                {
+                    "job_id": item.job_id,
+                    "required_slots": item.required_slots,
+                    "max_duration_seconds": item.max_duration_seconds,
+                    "depends_on": item.depends_on,
+                }
+                for item in payload.jobs
+            ]
+        )
+        return JobBatchResponse(jobs=[JobView(**job) for job in jobs])
 
     @app.get(
         "/jobs",
